@@ -19,6 +19,8 @@ Panel {
 
   // CLK_TCK, PAGESIZE, uptime, then every /proc/<pid>/stat line.
   readonly property string sampleCommand: "getconf CLK_TCK; getconf PAGESIZE; cat /proc/uptime; cat /proc/[0-9]*/stat 2>/dev/null"
+  // Re-checks /proc/<pid>/stat field 22 (starttime) immediately before signaling.
+  readonly property string verifiedKillCommand: "set -f; for spec in \"$@\"; do pid=${spec%%:*}; expected=${spec#*:}; case \"$pid:$expected\" in *[!0-9:]*) continue;; esac; [ -n \"$pid\" ] && [ -n \"$expected\" ] && [ \"$pid\" -gt 1 ] 2>/dev/null || continue; stat=$(cat \"/proc/$pid/stat\" 2>/dev/null) || continue; rest=${stat##*) }; [ \"$rest\" != \"$stat\" ] || continue; set -- $rest; [ $# -ge 22 ] || continue; shift 19; [ \"$1\" = \"$expected\" ] || continue; kill -KILL -- \"$pid\" 2>/dev/null || true; done"
   // Above this an app is likely spinning; its CPU figure turns urgent.
   readonly property real busyCpu: 80
 
@@ -31,6 +33,7 @@ Panel {
   property var webEntries: []
   property bool confirmOpen: false
   property var confirmApp: null
+  property var pendingForceQuitApp: null
 
   readonly property var selectedApp: apps.length > 0 && selectedIndex < apps.length ? apps[selectedIndex] : null
   readonly property bool vertical: bar ? bar.vertical : false
@@ -89,8 +92,8 @@ Panel {
     selectedIndex = selectedKey === "" ? Model.frontmostIndex(next) : Model.indexForKey(next, selectedKey, selectedIndex)
     apps = next
     selectedKey = apps.length > 0 ? apps[selectedIndex].key : ""
-    // The app being confirmed vanished (crashed, or quit on its own).
-    if (confirmOpen && (!confirmApp || !apps.some(function(a) { return a.key === root.confirmApp.key }))) cancelForceQuit()
+    // The app being confirmed vanished (crashed, or quit on its own) or its PID was reused.
+    if (confirmOpen && (!confirmApp || !apps.some(function(a) { return a.key === root.confirmApp.key && a.startTime === root.confirmApp.startTime }))) cancelForceQuit()
   }
 
   function select(index) {
@@ -125,15 +128,9 @@ Panel {
   function confirmForceQuit() {
     const app = confirmApp
     cancelForceQuit()
-    if (!app || !app.treePids || app.treePids.length === 0) return
-    const pids = []
-    for (let i = 0; i < app.treePids.length; i++) {
-      const pid = Math.floor(Number(app.treePids[i]))
-      if (isFinite(pid) && pid > 1) pids.push(String(pid))
-    }
-    if (pids.length === 0) return
-    Quickshell.execDetached(["kill", "-KILL", "--"].concat(pids))
-    afterAction.restart()
+    if (!app || !app.startTime || forceQuitSampleProc.running) return
+    pendingForceQuitApp = app
+    forceQuitSampleProc.running = true
   }
 
   onOpenedChanged: {
@@ -177,6 +174,30 @@ Panel {
         root.rebuild()
       }
     }
+  }
+
+  Process {
+    id: forceQuitSampleProc
+    command: ["sh", "-c", root.sampleCommand]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        const app = root.pendingForceQuitApp
+        root.pendingForceQuitApp = null
+        if (!app) return
+        const freshSample = Model.parseSample(text)
+        const targets = Model.resolveVerifiedTargets(app, freshSample, root.clients)
+        const specs = []
+        for (let i = 0; i < targets.length; i++) {
+          const spec = String(targets[i].pid) + ":" + String(targets[i].startTime)
+          if (/^\d+:\d+$/.test(spec)) specs.push(spec)
+        }
+        if (specs.length === 0) return
+        Quickshell.execDetached(["sh", "-c", root.verifiedKillCommand, "sh"].concat(specs))
+        afterAction.restart()
+      }
+    }
+    onExited: root.pendingForceQuitApp = null
   }
 
   // The first tick comes quickly so CPU figures appear within a second of

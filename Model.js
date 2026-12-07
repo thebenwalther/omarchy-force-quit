@@ -7,7 +7,7 @@ var PROTECTED_COMMS = { "Hyprland": true, "hyprland": true, "hyprland-dialog": t
 
 // Parses the output of SAMPLE_COMMAND: CLK_TCK, PAGESIZE, /proc/uptime, then
 // one /proc/<pid>/stat line per process. Returns
-// { uptime, procs: { pid: {pid, ppid, state, ticks, rssKb, comm} } }.
+// { uptime, procs: { pid: {pid, ppid, state, ticks, rssKb, startTime, comm} } }.
 function parseSample(text) {
   var lines = String(text || "").split("\n")
   var tck = Number(lines[0]) || 100
@@ -30,6 +30,7 @@ function parseSample(text) {
       state: rest[0],
       ticks: (Number(rest[11]) + Number(rest[12])) / tck,
       rssKb: Number(rest[21]) * pageKb,
+      startTime: /^\d+$/.test(rest[19]) ? rest[19] : "",
       comm: line.slice(open + 2, close)
     }
   }
@@ -46,6 +47,7 @@ function cpuByPid(prev, sample) {
   for (var key in sample.procs) {
     var before = prev.procs[key]
     if (!before) continue
+    if (before.startTime && sample.procs[key].startTime && before.startTime !== sample.procs[key].startTime) continue
     out[key] = Math.max(0, (sample.procs[key].ticks - before.ticks) / elapsed * 100)
   }
   return out
@@ -186,18 +188,26 @@ function buildApps(clients, sample, cpu, nameFor) {
     var first = app.windows[0]
     var sharedWith = namesByPid[app.pid].filter(function(n) { return n !== app.name })
     var tree = descendants(app.pid, procs, kids, appPids)
+    var treeTargets = []
     var cpuTotal = null
     var rss = 0
     for (var k = 0; k < tree.length; k++) {
-      var p = procs[tree[k]]
+      var targetPid = Math.floor(Number(tree[k]))
+      var p = procs[targetPid]
       if (!p) continue
       rss += p.rssKb
-      if (cpu && cpu[tree[k]] !== undefined) cpuTotal = (cpuTotal || 0) + cpu[tree[k]]
+      if (cpu && cpu[targetPid] !== undefined) cpuTotal = (cpuTotal || 0) + cpu[targetPid]
+      if (targetPid > 1 && /^\d+$/.test(p.startTime) && !PROTECTED_COMMS[p.comm]) {
+        treeTargets.push({ pid: targetPid, startTime: p.startTime })
+      }
     }
-    var state = procs[app.pid] ? procs[app.pid].state : ""
+    var rootProc = procs[app.pid]
+    var rootStartTime = rootProc ? rootProc.startTime : ""
+    var state = rootProc ? rootProc.state : ""
     apps.push({
       key: app.key,
       pid: app.pid,
+      startTime: rootStartTime,
       name: app.name,
       icon: (app.resolved && app.resolved.icon) || "",
       cls: first.cls,
@@ -212,7 +222,8 @@ function buildApps(clients, sample, cpu, nameFor) {
       stopped: state === "T" || state === "t",
       // 0 = the window focused right now; lower means used more recently.
       focusRank: first.focusHistoryID,
-      treePids: tree
+      treePids: tree,
+      treeTargets: treeTargets
     })
   }
 
@@ -270,6 +281,57 @@ function indexForKey(apps, key, fallbackIndex) {
   return Math.max(0, Math.min(fallbackIndex, apps.length - 1))
 }
 
+// Re-resolves the target process and its descendants from a fresh /proc sample
+// at confirmation time, returning only { pid, startTime } entries whose identity
+// matches the confirmed app (aborting entirely if the root PID exited or was
+// reused, and skipping descendants whose PID was reused).
+function resolveVerifiedTargets(app, freshSample, clients) {
+  if (!app || !freshSample || !freshSample.procs) return []
+  var procs = freshSample.procs
+  var rootPid = Math.floor(Number(app.pid))
+  var expectedRootStart = String(app.startTime || "")
+  if (!(rootPid > 1) || !/^\d+$/.test(expectedRootStart)) return []
+
+  var freshRoot = procs[rootPid]
+  if (!freshRoot || PROTECTED_COMMS[freshRoot.comm] || freshRoot.startTime !== expectedRootStart) {
+    return []
+  }
+
+  var stopAt = {}
+  var list = Array.isArray(clients) ? clients : []
+  for (var i = 0; i < list.length; i++) {
+    var c = list[i]
+    var cPid = Math.floor(Number(c && c.pid))
+    if (cPid > 1 && cPid !== rootPid && (!c || c.mapped !== false)) stopAt[cPid] = true
+  }
+
+  var capturedStartByPid = {}
+  var captured = Array.isArray(app.treeTargets) ? app.treeTargets : []
+  for (var j = 0; j < captured.length; j++) {
+    var entry = captured[j]
+    var cTargetPid = Math.floor(Number(entry && entry.pid))
+    var cStart = String((entry && entry.startTime) || "")
+    if (cTargetPid > 1 && /^\d+$/.test(cStart)) capturedStartByPid[cTargetPid] = cStart
+  }
+
+  var tree = descendants(rootPid, procs, null, stopAt)
+  var verified = []
+  var rootStartNum = Number(freshRoot.startTime)
+  for (var k = 0; k < tree.length; k++) {
+    var pid = Math.floor(Number(tree[k]))
+    if (!(pid > 1)) continue
+    var p = procs[pid]
+    if (!p || !/^\d+$/.test(p.startTime) || PROTECTED_COMMS[p.comm]) continue
+    if (capturedStartByPid[pid] !== undefined) {
+      if (capturedStartByPid[pid] !== p.startTime) continue
+    } else if (pid !== rootPid && Number(p.startTime) < rootStartNum) {
+      continue
+    }
+    verified.push({ pid: pid, startTime: p.startTime })
+  }
+  return verified
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     parseSample: parseSample,
@@ -283,6 +345,7 @@ if (typeof module !== "undefined") {
     formatMemory: formatMemory,
     formatCpu: formatCpu,
     confirmMessage: confirmMessage,
-    indexForKey: indexForKey
+    indexForKey: indexForKey,
+    resolveVerifiedTargets: resolveVerifiedTargets
   }
 }
