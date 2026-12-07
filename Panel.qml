@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import Quickshell
@@ -32,10 +33,21 @@ Panel {
   property var confirmApp: null
 
   readonly property var selectedApp: apps.length > 0 && selectedIndex < apps.length ? apps[selectedIndex] : null
-  readonly property color fg: bar ? bar.foreground : Commons.Color.foreground
+  readonly property bool vertical: bar ? bar.vertical : false
+  readonly property int barSize: bar ? bar.barSize : Style.bar.sizeHorizontal
+  property string fixedEdge: "center"
+  property bool inTraySection: false
+  readonly property bool acceptsUnderFullscreen: true
+  property bool underFullscreen: false
+
+  readonly property var confirmDialog: panel.loadedContent ? panel.loadedContent.confirmDialogItem : null
+
+  readonly property color fg: Commons.Color.popups.text
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
+  readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property color hoverFill: Style.hoverFillFor(fg, Commons.Color.accent)
   readonly property color selectedFill: Style.selectedFillFor(fg, Commons.Color.accent)
-  readonly property color dim: Qt.darker(fg, 1.5)
+  readonly property color dim: Util.alpha(fg, 0.65)
 
   function refresh() {
     if (!clientsProc.running) clientsProc.running = true
@@ -45,40 +57,40 @@ Panel {
   // Desktop entries as plain objects for Model.matchEntry, rebuilt per open
   // so newly installed web apps resolve without restarting the shell.
   function loadEntries() {
-    var values = DesktopEntries.applications.values || []
-    var out = []
-    for (var i = 0; i < values.length; i++) {
-      var e = values[i]
+    const values = DesktopEntries.applications.values || []
+    const out = []
+    for (let i = 0; i < values.length; i++) {
+      const e = values[i]
       out.push({ name: e.name, icon: e.icon, exec: e.execString })
     }
     webEntries = out
   }
 
   function resolveName(cls) {
-    var entry = Model.matchEntry(cls, root.webEntries)
+    let entry = Model.matchEntry(cls, root.webEntries)
     if (!entry) {
-      var found = DesktopEntries.heuristicLookup(cls)
+      const found = DesktopEntries.heuristicLookup(cls)
       if (found) entry = { name: found.name, icon: found.icon }
     }
     return entry
   }
 
   function iconSource(app) {
-    var value = String((app && app.icon) || "")
+    const value = String((app && app.icon) || "")
     if (value.charAt(0) === "/") return Util.fileUrl(value)
-    var themed = value.length > 0 ? Quickshell.iconPath(value, true) : ""
+    let themed = value.length > 0 ? Quickshell.iconPath(value, true) : ""
     if (themed.length === 0 && app) themed = Quickshell.iconPath(String(app.cls).toLowerCase(), true)
     return themed.length > 0 ? themed : Quickshell.iconPath("application-x-executable", true)
   }
 
   function rebuild() {
     if (clients === null || sample === null) return
-    var next = Model.buildApps(clients, sample, Model.cpuByPid(prevSample, sample), root.resolveName)
+    const next = Model.buildApps(clients, sample, Model.cpuByPid(prevSample, sample), root.resolveName)
     selectedIndex = selectedKey === "" ? Model.frontmostIndex(next) : Model.indexForKey(next, selectedKey, selectedIndex)
     apps = next
     selectedKey = apps.length > 0 ? apps[selectedIndex].key : ""
     // The app being confirmed vanished (crashed, or quit on its own).
-    if (confirmOpen && !apps.some(function(a) { return a.key === root.confirmApp.key })) cancelForceQuit()
+    if (confirmOpen && (!confirmApp || !apps.some(function(a) { return a.key === root.confirmApp.key }))) cancelForceQuit()
   }
 
   function select(index) {
@@ -88,10 +100,12 @@ Panel {
   }
 
   function quitSelected() {
-    var app = selectedApp
+    const app = selectedApp
     if (!app) return
-    for (var i = 0; i < app.addresses.length; i++) {
-      Quickshell.execDetached(["hyprctl", "dispatch", "hl.dsp.window.close({ window = \"address:" + app.addresses[i] + "\" })"])
+    for (let i = 0; i < app.addresses.length; i++) {
+      const address = String(app.addresses[i] || "")
+      if (!/^0x[0-9a-fA-F]+$/.test(address)) continue
+      Quickshell.execDetached(["hyprctl", "dispatch", "hl.dsp.window.close({ window = \"address:" + address + "\" })"])
     }
     afterAction.restart()
   }
@@ -99,7 +113,7 @@ Panel {
   function askForceQuit() {
     if (!selectedApp) return
     confirmApp = selectedApp
-    confirmDialog.selectedIndex = 1
+    if (confirmDialog) confirmDialog.selectedIndex = 1
     confirmOpen = true
   }
 
@@ -109,15 +123,25 @@ Panel {
   }
 
   function confirmForceQuit() {
-    var app = confirmApp
+    const app = confirmApp
     cancelForceQuit()
-    if (!app || app.treePids.length === 0) return
-    Quickshell.execDetached(["kill", "-KILL"].concat(app.treePids.map(String)))
+    if (!app || !app.treePids || app.treePids.length === 0) return
+    const pids = []
+    for (let i = 0; i < app.treePids.length; i++) {
+      const pid = Math.floor(Number(app.treePids[i]))
+      if (isFinite(pid) && pid > 1) pids.push(String(pid))
+    }
+    if (pids.length === 0) return
+    Quickshell.execDetached(["kill", "-KILL", "--"].concat(pids))
     afterAction.restart()
   }
 
   onOpenedChanged: {
     if (opened) {
+      if (bar && bar.sessionLocked) {
+        close()
+        return
+      }
       // Start on the frontmost app, never a selection left from last time.
       selectedKey = ""
       prevSample = null
@@ -174,9 +198,11 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
+    foreground: root.barForeground
+    interactive: !root.underFullscreen
     text: "󰅜"
     tooltipText: "Force Quit"
-    onPressed: function(b) { root.toggle() }
+    onPressed: function() { root.toggle() }
   }
 
   KeyboardPanel {
@@ -185,12 +211,14 @@ Panel {
     owner: root
     bar: root.bar
     open: root.opened
-    focusTarget: keyCatcher
+    focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(420))
-    contentHeight: panel.fittedContentHeight(Math.max(column.implicitHeight, root.confirmOpen ? Style.space(190) : 0))
+    contentHeight: panel.fittedContentHeight(Math.max(panel.loadedContentHeight, root.confirmOpen ? Style.space(190) : 0))
 
-    PanelKeyCatcher {
+    content: PanelKeyCatcher {
       id: keyCatcher
+      property alias confirmDialogItem: confirmDialog
+      implicitHeight: column.implicitHeight
       anchors.fill: parent
 
       onMoveRequested: function(dx, dy) {
@@ -225,8 +253,8 @@ Panel {
             id: heroIcon
             textFormat: Text.PlainText
             text: "󰅜"
-            color: root.bar.foreground
-            font.family: root.bar.fontFamily
+            color: root.fg
+            font.family: root.fontFamily
             font.pixelSize: Style.font.display
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
@@ -243,8 +271,8 @@ Panel {
             Text {
               textFormat: Text.PlainText
               text: "Force Quit"
-              color: root.bar.foreground
-              font.family: root.bar.fontFamily
+              color: root.fg
+              font.family: root.fontFamily
               font.pixelSize: Style.font.title
               font.bold: true
             }
@@ -252,8 +280,8 @@ Panel {
             Text {
               textFormat: Text.PlainText
               text: root.clients === null ? "LOADING…" : (root.apps.length === 1 ? "1 APP OPEN" : root.apps.length + " APPS OPEN")
-              color: Qt.darker(root.bar.foreground, 1.4)
-              font.family: root.bar.fontFamily
+              color: root.dim
+              font.family: root.fontFamily
               font.pixelSize: Style.font.caption
               font.bold: true
               font.letterSpacing: 1.2
@@ -261,7 +289,7 @@ Panel {
           }
         }
 
-        PanelSeparator { foreground: root.bar.foreground }
+        PanelSeparator { foreground: root.fg }
 
         ListView {
           id: appList
@@ -294,11 +322,11 @@ Panel {
           visible: root.clients !== null && root.apps.length === 0
           text: "No apps are open."
           color: root.dim
-          font.family: root.bar.fontFamily
+          font.family: root.fontFamily
           font.pixelSize: Style.font.bodySmall
         }
 
-        PanelSeparator { foreground: root.bar.foreground }
+        PanelSeparator { foreground: root.fg }
 
         Item {
           width: parent.width
@@ -309,7 +337,7 @@ Panel {
             textFormat: Text.PlainText
             text: "q quit · ↵ force quit"
             color: root.dim
-            font.family: root.bar.fontFamily
+            font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             anchors.left: parent.left
             anchors.verticalCenter: parent.verticalCenter
@@ -326,8 +354,8 @@ Panel {
               enabled: !!root.selectedApp
               opacity: enabled ? 1 : 0.4
               fontSize: Style.font.bodySmall
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
+              foreground: root.fg
+              fontFamily: root.fontFamily
               bordered: true
               onClicked: root.quitSelected()
             }
@@ -337,8 +365,8 @@ Panel {
               enabled: !!root.selectedApp
               opacity: enabled ? 1 : 0.4
               fontSize: Style.font.bodySmall
-              foreground: root.bar.foreground
-              fontFamily: root.bar.fontFamily
+              foreground: root.fg
+              fontFamily: root.fontFamily
               bordered: true
               onClicked: root.askForceQuit()
             }
@@ -353,7 +381,9 @@ Panel {
         opened: root.confirmOpen
         message: Model.confirmMessage(root.confirmApp)
         confirmText: "Force Quit"
-        fontFamily: root.bar.fontFamily
+        background: Commons.Color.popups.background
+        foreground: root.fg
+        fontFamily: root.fontFamily
         onCanceled: root.cancelForceQuit()
         onConfirmed: root.confirmForceQuit()
       }
@@ -368,7 +398,7 @@ Panel {
     readonly property bool busy: app.cpu !== null && app.cpu >= root.busyCpu
 
     hasCursor: root.selectedIndex === rowIndex
-    foreground: root.bar.foreground
+    foreground: root.fg
     fill: root.hoverFill
     currentFill: root.selectedFill
     implicitHeight: rowContent.implicitHeight + Style.spacing.rowPaddingX
@@ -415,8 +445,8 @@ Panel {
         Text {
           textFormat: Text.PlainText
           text: row.app.name
-          color: root.bar.foreground
-          font.family: root.bar.fontFamily
+          color: root.fg
+          font.family: root.fontFamily
           font.pixelSize: Style.font.body
           elide: Text.ElideRight
           width: parent.width
@@ -426,8 +456,8 @@ Panel {
           textFormat: Text.PlainText
           text: row.app.stopped ? "Frozen — not responding" : row.app.subtitle
           visible: text.length > 0
-          color: row.app.stopped ? Commons.Color.urgent : root.dim
-          font.family: root.bar.fontFamily
+          color: row.app.stopped ? root.urgent : root.dim
+          font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           elide: Text.ElideRight
           width: parent.width
@@ -443,8 +473,8 @@ Panel {
         Text {
           textFormat: Text.PlainText
           text: Model.formatCpu(row.app.cpu) + " CPU"
-          color: row.busy ? Commons.Color.urgent : root.bar.foreground
-          font.family: root.bar.fontFamily
+          color: row.busy ? root.urgent : root.fg
+          font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           font.bold: row.busy
           anchors.right: parent.right
@@ -454,7 +484,7 @@ Panel {
           textFormat: Text.PlainText
           text: Model.formatMemory(row.app.rssKb)
           color: root.dim
-          font.family: root.bar.fontFamily
+          font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           anchors.right: parent.right
         }
